@@ -23,6 +23,7 @@ import {
   tokenDecimals,
   TokenKey,
   getTokenAddresses,
+  isTokenKey,
 } from '@/lib/constants';
 import { TransferRequest } from '@/lib/types/transfer';
 import { InsufficientBalanceError } from '@/lib/errors';
@@ -41,18 +42,26 @@ const { network } = getNetworkConfig();
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export async function POST(request: NextRequest): Promise<NextResponse> {
-  // Get account details
-  const session = await getServerSession(authOptions);
-
   try {
-    const { recipients, token }: TransferRequest = await request.json();
-
-    if (!recipients || !token) {
-      return NextResponse.json(
-        { error: 'Missing required fields' },
-        { status: 400 }
-      );
+    // Keep the API route independently protected even though middleware also
+    // guards /api/account/*.
+    const session = await getServerSession(authOptions);
+    if (!session?.user?.id) {
+      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
+
+    let body: unknown;
+    try {
+      body = await request.json();
+    } catch {
+      return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
+    }
+
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return NextResponse.json({ error: 'Invalid request body' }, { status: 400 });
+    }
+
+    const { recipients, token } = body as Partial<TransferRequest>;
 
     if (!Array.isArray(recipients) || recipients.length === 0) {
       return NextResponse.json(
@@ -61,47 +70,90 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       );
     }
 
-    const invalidEmails = recipients
+    if (typeof token !== 'string' || !isTokenKey(token.toLowerCase())) {
+      return NextResponse.json(
+        { error: 'Unsupported token. Choose ETH, USDC, EURC, or cbBTC.' },
+        { status: 400 }
+      );
+    }
+
+    const tokenKey = token.toLowerCase() as TokenKey;
+    const decimalPrecision = tokenDecimals[tokenKey];
+
+    const malformedRecipientIndex = recipients.findIndex(
+      (recipient) =>
+        !recipient ||
+        typeof recipient !== 'object' ||
+        typeof recipient.recipientId !== 'string' ||
+        typeof recipient.amount !== 'string'
+    );
+
+    if (malformedRecipientIndex !== -1) {
+      return NextResponse.json(
+        { error: `Invalid recipient data in row ${malformedRecipientIndex + 1}` },
+        { status: 400 }
+      );
+    }
+
+    const normalizedRecipients = recipients.map((recipient) => ({
+      recipientId: recipient.recipientId.trim(),
+      amount: recipient.amount.trim(),
+    }));
+
+    const invalidEmails = normalizedRecipients
       .map((recipient, index) => ({ email: recipient.recipientId, index }))
       .filter(({ email }) => !EMAIL_REGEX.test(email));
 
     if (invalidEmails.length > 0) {
       return NextResponse.json(
         {
-          error: `Invalid email format in row ${invalidEmails[0].index + 1}: ${invalidEmails[0].email}`,
+          error: `Invalid email format in row ${invalidEmails[0].index + 1}`,
         },
         { status: 400 }
       );
     }
 
-    const account = await cdpClient.evm.getAccount({ name: session!.user.id });
+    const invalidAmount = normalizedRecipients.findIndex(({ amount }) => {
+      if (!/^\d+(?:\.\d+)?$/.test(amount)) {
+        return true;
+      }
 
-    const recipientIds = recipients.map((r) => r.recipientId);
+      const fractionalDigits = amount.split('.')[1]?.length ?? 0;
+      if (fractionalDigits > decimalPrecision) {
+        return true;
+      }
 
-    const decimalPrecision = tokenDecimals[token as TokenKey];
-    const amounts = recipients.map((r) =>
-      parseUnits(r.amount, decimalPrecision)
+      return parseUnits(amount, decimalPrecision) <= BigInt(0);
+    });
+
+    if (invalidAmount !== -1) {
+      return NextResponse.json(
+        {
+          error: `Invalid amount in row ${invalidAmount + 1}: enter a positive amount with no more than ${decimalPrecision} decimal places`,
+        },
+        { status: 400 }
+      );
+    }
+
+    const account = await cdpClient.evm.getAccount({ name: session.user.id });
+    const amounts = normalizedRecipients.map((recipient) =>
+      parseUnits(recipient.amount, decimalPrecision)
     );
     const totalTransferAmount = amounts.reduce(
       (sum, amount) => sum + amount,
       BigInt(0)
     );
 
-    const sanitizedToken = token.toLowerCase();
-
-    const tokenBalance = await getBalanceForAddress(
-      account.address,
-      sanitizedToken
-    );
+    const tokenBalance = await getBalanceForAddress(account.address, tokenKey);
     const rawTokenBalance = parseUnits(tokenBalance, decimalPrecision);
     if (rawTokenBalance < totalTransferAmount) {
       throw new InsufficientBalanceError(
-        `Insufficient ${sanitizedToken} balance for transfer. Required: ${formatUnits(totalTransferAmount, decimalPrecision)} ${sanitizedToken}`
+        `Insufficient ${tokenKey} balance for transfer. Required: ${formatUnits(totalTransferAmount, decimalPrecision)} ${tokenKey}`
       );
     }
 
     const recipientAccounts = await Promise.all(
-      recipientIds.map(async (recipientId: string) => {
+      normalizedRecipients.map(async ({ recipientId }) => {
         const sha256Email = hashEmail(recipientId);
         let user = await getUserByEmailHash(sha256Email);
 
@@ -113,17 +165,15 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       })
     );
     const recipientAddresses = recipientAccounts.map(
-      (account) => account.address as Address
+      (recipientAccount) => recipientAccount.address as Address
     );
 
-    if (token !== 'eth') {
-      const tokenAddress = getTokenAddresses(network === 'base')[
-        token as TokenKey
-      ];
-      const result = await cdpClient.evm.sendTransaction({
+    if (tokenKey !== 'eth') {
+      const tokenAddress = getTokenAddresses(network === 'base')[tokenKey];
+      const approval = await cdpClient.evm.sendTransaction({
         address: account.address as `0x${string}`,
         transaction: {
-          to: tokenAddress as `0x${string}`,
+          to: tokenAddress,
           data: encodeFunctionData({
             abi: erc20approveAbi,
             functionName: 'approve',
@@ -140,19 +190,30 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       });
 
       await publicClient.waitForTransactionReceipt({
-        hash: result.transactionHash as `0x${string}`,
+        hash: approval.transactionHash as `0x${string}`,
       });
     }
 
     const result = await executeTransfers({
       senderAccount: account,
-      token: sanitizedToken as TokenKey,
+      token: tokenKey,
       addresses: recipientAddresses,
       amounts,
       totalAmount: totalTransferAmount,
     });
 
-    return NextResponse.json({ recipients, result });
+    if (!result.success) {
+      return NextResponse.json(
+        {
+          recipients: normalizedRecipients,
+          result,
+          error: result.error ?? 'Transfer failed',
+        },
+        { status: 502 }
+      );
+    }
+
+    return NextResponse.json({ recipients: normalizedRecipients, result });
   } catch (error) {
     console.error('Transfer error:', error);
     return NextResponse.json(
@@ -160,7 +221,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         error:
           error instanceof Error ? error.message : 'Failed to process transfer',
       },
-      { status: 500 }
+      { status: error instanceof InsufficientBalanceError ? 422 : 500 }
     );
   }
 }

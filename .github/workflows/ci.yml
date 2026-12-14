@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Type check
+        run: bun run typecheck
+
+      - name: Lint
+        run: bun run lint
+
+      - name: Build
+        run: bun run build
+        env:
+          NODE_ENV: production
+          DATABASE_URL: postgres://postgres:postgres@localhost:5432/ci
+          CDP_API_KEY_ID: ci-placeholder
+          CDP_API_KEY_SECRET: ci-placeholder
+          CDP_WALLET_SECRET: ci-placeholder
+          NEXTAUTH_URL: http://localhost:3000
+          NEXTAUTH_SECRET: ci-placeholder-secret-for-build-only
+          BASE_NODE_URL: https://sepolia.base.org
+          USE_MAINNET: "false"
+          NEXT_PUBLIC_USE_MAINNET: "false"
+          GASLITE_DROP_ADDRESS: "0x3D5D4557426857CB91ce3fB39f26dFFF310b2591"
